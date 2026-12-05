@@ -480,6 +480,7 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
             geli_fling_value = 50,
             blacksmith_m2_serum = false,
             battle_theme = false,
+            true_black_flash = false,
             battle_theme_volume = 50,
             better_blade_enabled = false,
             better_blade_verto_weapon = "",
@@ -1815,6 +1816,7 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
         local battle_fade_serial = 0
         local battle_play_serial = 0
         local battle_last_error = nil
+        local tbf_locked = false -- suppress normal music throughout the aura / track session
 
         local function battle_notify(message)
             pcall(function()
@@ -2057,7 +2059,7 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
         end
 
         local function battle_play_new_theme()
-            if not cheat_client.config.battle_theme
+            if tbf_locked or not cheat_client.config.battle_theme
                 or battle_fading
                 or not battle_in_danger()
                 or (shared and shared.is_unloading)
@@ -2078,6 +2080,7 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
 
             for _, entry in ipairs(battle_build_candidates()) do
                 if serial ~= battle_play_serial
+                    or tbf_locked
                     or not cheat_client.config.battle_theme
                     or battle_fading
                     or not battle_in_danger()
@@ -2091,6 +2094,7 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
                     local asset, asset_err = battle_make_asset(path)
                     if asset then
                         if serial ~= battle_play_serial
+                            or tbf_locked
                             or not cheat_client.config.battle_theme
                             or battle_fading
                             or not battle_in_danger()
@@ -2141,6 +2145,945 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
                 battle_sound.TimePosition = 0
                 battle_sound.Volume = 0
             end)
+        end
+
+
+        -- TRUE BLACK FLASH: visual-only V24 runtime and independent music priority.
+        local function start_tbf_visuals(onImpact)
+            -- True Black Flash: client-only hit VFX.
+            -- Reconstructed from TrueBlackFlash.rbxm; no external script or local model file needed.
+            local Players = game:GetService("Players")
+            local Workspace = game:GetService("Workspace")
+            local Debris = game:GetService("Debris")
+            local UIS = game:GetService("UserInputService")
+            local RunService = game:GetService("RunService")
+            local player = Players.LocalPlayer
+            local live = Workspace:WaitForChild("Live")
+
+            local DAMAGE = 40
+            local TRIGGER_CHANCE = 0.45
+            local hitRandom = Random.new()
+            local REACH = 13
+            local SWING_WINDOW = 1
+            local CUE_WINDOW = 0.16
+            local FLASH_TIME = 0.22
+            local EXTRA_IMPACT_VOLUME = 3
+            local FOV_MULTIPLIER = 1.8
+            local FOV_LEAD = 0.12
+            local FOV_ATTACK = 0.10
+            local FOV_HOLD = 0.25
+            local FOV_RECOVERY = 0.45
+            local DEBUG = false
+            local FALLBACK_MANA_COLOR = Color3.fromRGB(105, 25, 255)
+
+            -- Read the current visible mana color on each impact, including custom colors.
+            local function getManaColor()
+                local pg = player:FindFirstChildOfClass("PlayerGui")
+                local stat = pg and pg:FindFirstChild("StatGui")
+                local left = stat and stat:FindFirstChild("LeftContainer")
+                local mana = left and left:FindFirstChild("Mana")
+                local slider = mana and mana:FindFirstChild("Slider")
+                if slider and slider:IsA("GuiObject") then
+                    return slider.BackgroundColor3
+                end
+                local char = player.Character
+                local abilities = char and char:FindFirstChild("ManaAbilities")
+                local sprint = abilities and abilities:FindFirstChild("ManaSprint")
+                if sprint and sprint:IsA("Color3Value") then
+                    return sprint.Value
+                end
+                return FALLBACK_MANA_COLOR
+            end
+
+            local alive = true
+            local connections, targets = {}, {}
+            local function connect(signal, callback, list)
+                local c = signal:Connect(callback)
+                table.insert(list or connections, c)
+                return c
+            end
+            local function make(class, parent, properties)
+                local obj = Instance.new(class)
+                for k,v in pairs(properties or {}) do
+                    local ok, err = pcall(function() obj[k] = v end)
+                    if not ok and DEBUG then warn("[BlackFlash]", k, err) end
+                end
+                obj.Parent = parent
+                return obj
+            end
+            local function rootOf(model)
+                return model and model:FindFirstChild("HumanoidRootPart")
+            end
+            -- Target aura: source asset when present, otherwise embedded emitters.
+            local ReplicatedStorage = game:GetService("ReplicatedStorage")
+            local AURA_DURATION = 2
+            local activeAuras = {}
+
+            local function auraNumberSequence(points)
+                local keys = {}
+                for _, p in ipairs(points) do
+                    keys[#keys + 1] = NumberSequenceKeypoint.new(p[1], p[2], p[3] or 0)
+                end
+                return NumberSequence.new(keys)
+            end
+
+            local function auraEmitter(parent, s)
+                local colors = {}
+                for _, p in ipairs(s.color) do
+                    colors[#colors + 1] = ColorSequenceKeypoint.new(p[1], Color3.new(p[2], p[3], p[4]))
+                end
+                return make("ParticleEmitter", parent, {
+                    Name = s.name, Enabled = true, Texture = s.texture,
+                    Color = ColorSequence.new(colors), Size = auraNumberSequence(s.size),
+                    Transparency = auraNumberSequence(s.transparency),
+                    Squash = auraNumberSequence(s.squash or {{0,0},{1,0}}),
+                    Lifetime = NumberRange.new(s.lifetime), Speed = NumberRange.new(s.speedMin,s.speedMax),
+                    Rotation = NumberRange.new(s.rotationMin,s.rotationMax), RotSpeed = NumberRange.new(0),
+                    Rate = s.rate, Drag = s.drag, Acceleration = s.acceleration, SpreadAngle = s.spread,
+                    EmissionDirection = s.direction, Orientation = s.orientation, TimeScale = s.timeScale or 1,
+                    LightEmission = s.lightEmission, LightInfluence = 1, Brightness = 1, ZOffset = 1,
+                    LockedToPart = true, Shape = Enum.ParticleEmitterShape.Box,
+                    ShapeStyle = Enum.ParticleEmitterShapeStyle.Volume,
+                    ShapeInOut = Enum.ParticleEmitterShapeInOut.Outward
+                })
+            end
+
+            local function buildTargetAura()
+                local assets = ReplicatedStorage:FindFirstChild("Assets")
+                local sourcePart = assets and assets:FindFirstChild("BlackFlashCooldown")
+                local source = sourcePart and sourcePart:FindFirstChild("BlackFlash")
+                if source and source:IsA("Attachment") then
+                    return source:Clone()
+                end
+                local attachment = make("Attachment", nil, {Name = "BlackFlash", CFrame = CFrame.new(0,0,-0.900909)})
+                auraEmitter(attachment, {
+                    name = "5", texture = "rbxassetid://8214516993", rate = 20,
+                    color = {{0,0,0.431373,1},{1,0,0.431373,1}},
+                    size = {{0,0},{1,6.353591}}, transparency = {{0,0.76875},{1,1}},
+                    lifetime = 0.2, speedMin = 0, speedMax = 0, rotationMin = -360, rotationMax = 360,
+                    drag = 0, acceleration = Vector3.zero, spread = Vector2.zero,
+                    direction = Enum.NormalId.Top, orientation = Enum.ParticleOrientation.FacingCamera,
+                    lightEmission = 1,
+                })
+                auraEmitter(attachment, {
+                    name = "50", texture = "rbxassetid://7216855914", rate = 50,
+                    color = {{0,0,0,0},{1,0,0.215686,1}},
+                    size = {{0,0.110497},{1,0}}, transparency = {{0,0},{1,0}},
+                    squash = {{0,0},{0.0610973,0.15},{0.140898,-0.075},{0.304239,0.1875},{0.427681,-0.0375},{1,0}},
+                    lifetime = 1, speedMin = 25, speedMax = 30, rotationMin = -90, rotationMax = -90,
+                    drag = 10, acceleration = Vector3.new(0,15,0), spread = Vector2.new(180,180),
+                    direction = Enum.NormalId.Front, orientation = Enum.ParticleOrientation.FacingCamera,
+                    timeScale = 0.6, lightEmission = 0,
+                })
+                auraEmitter(attachment, {
+                    name = "15", texture = "rbxassetid://1269254614", rate = 50,
+                    color = {{0,0,0,0},{1,0.0235294,0.415686,1}},
+                    size = {{0,0},{0.0739348,0.939226},{1,0}}, transparency = {{0,0},{1,0}},
+                    lifetime = 0.4, speedMin = 25, speedMax = 30, rotationMin = -90, rotationMax = -90,
+                    drag = 15, acceleration = Vector3.new(0,35,0), spread = Vector2.new(180,180),
+                    direction = Enum.NormalId.Front, orientation = Enum.ParticleOrientation.VelocityParallel,
+                    lightEmission = 0.4,
+                })
+                return attachment
+            end
+
+            local function playTargetAura(target, manaColor)
+                local root = rootOf(target)
+                if not root or not root.Parent then return end
+                local old = activeAuras[target]
+                if old then old:Destroy() end
+                local aura = buildTargetAura()
+                aura.Name = "LocalBlackFlashTargetAura"
+                for _, emitter in ipairs(aura:GetDescendants()) do
+                    if emitter:IsA("ParticleEmitter") then
+                        -- Match the existing mana-color theme without losing the black gradient.
+                        local keys = {}
+                        for _, key in ipairs(emitter.Color.Keypoints) do
+                            local c = key.Value
+                            local strength = math.max(c.R,c.G,c.B)
+                            keys[#keys + 1] = ColorSequenceKeypoint.new(key.Time, Color3.new(
+                                manaColor.R * strength, manaColor.G * strength, manaColor.B * strength))
+                        end
+                        emitter.Color = ColorSequence.new(keys)
+                        emitter.Enabled = true
+                    end
+                end
+                activeAuras[target] = aura
+                aura.Parent = root
+                Debris:AddItem(aura, AURA_DURATION)
+                task.delay(AURA_DURATION, function()
+                    if activeAuras[target] == aura then activeAuras[target] = nil end
+                end)
+            end
+
+            -- Heavenly Cloak: visual-only reconstruction of cloaky.rbxm's UberParticle.
+            -- The source uses an infinite Rate; use a finite adjustable rate for client performance.
+            local SELF_AURA_DURATION = 120
+            local SELF_AURA_RATE = 100
+            local selfAuraEmitters = {}
+            local selfAuraSerial = 0
+            local selfAuraCharacter
+
+            local function clearSelfAura()
+                selfAuraSerial += 1
+                for _, emitter in ipairs(selfAuraEmitters) do
+                    emitter:Destroy()
+                end
+                table.clear(selfAuraEmitters)
+                selfAuraCharacter = nil
+            end
+
+            local function playSelfAura(manaColor)
+                local char = player.Character
+                if not alive or not char or not char.Parent then return end
+                local colors = ColorSequence.new({
+                    ColorSequenceKeypoint.new(0, manaColor),
+                    ColorSequenceKeypoint.new(0.42, manaColor),
+                    ColorSequenceKeypoint.new(0.63394343853, manaColor:Lerp(Color3.new(1, 1, 1), 0.28)),
+                    ColorSequenceKeypoint.new(1, manaColor:Lerp(Color3.new(1, 1, 1), 0.45))
+                })
+                local hasEmitter = false
+                for _, emitter in ipairs(selfAuraEmitters) do
+                    if emitter.Parent and emitter.Enabled and emitter:IsDescendantOf(char) then hasEmitter = true break end
+                end
+                if selfAuraCharacter ~= char or not hasEmitter then
+                    clearSelfAura()
+                    selfAuraCharacter = char
+                    local parts = {"Torso", "Left Leg", "Right Leg", "Right Arm", "Left Arm", "Head", "Torso"}
+                    if not char:FindFirstChild("Torso") then
+                        -- R15 fallback: cover all body segments, not accessories.
+                        parts = {"Head", "UpperTorso", "LowerTorso", "LeftUpperArm", "LeftLowerArm", "LeftHand",
+                            "RightUpperArm", "RightLowerArm", "RightHand", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+                            "RightUpperLeg", "RightLowerLeg", "RightFoot"}
+                    end
+                    for _, name in ipairs(parts) do
+                        local part = char:FindFirstChild(name)
+                        if part and part:IsA("BasePart") then
+                            local emitter = make("ParticleEmitter", part, {
+                                Name = "LocalHeavenlyCloakUberParticle",
+                                Enabled = true, Texture = "rbxassetid://258128463",
+                                Color = colors,
+                                Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 0.65), NumberSequenceKeypoint.new(1, 0)}),
+                                Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(1, 0.243749976)}),
+                                Squash = NumberSequence.new(0),
+                                Lifetime = NumberRange.new(1), Speed = NumberRange.new(0.2),
+                                Rotation = NumberRange.new(37, 999), RotSpeed = NumberRange.new(-100),
+                                Rate = math.min(SELF_AURA_RATE, SELF_AURA_RATE * 7 / #parts), Drag = -5, Acceleration = Vector3.zero,
+                                SpreadAngle = Vector2.zero, EmissionDirection = Enum.NormalId.Top,
+                                Orientation = Enum.ParticleOrientation.FacingCamera,
+                                TimeScale = 1, LightEmission = 0.8, LightInfluence = 0,
+                                Brightness = 1, ZOffset = -1, LockedToPart = true,
+                                Shape = Enum.ParticleEmitterShape.Box,
+                                ShapeStyle = Enum.ParticleEmitterShapeStyle.Volume,
+                                ShapeInOut = Enum.ParticleEmitterShapeInOut.Outward,
+                                VelocityInheritance = 0, WindAffectsDrag = false
+                            })
+                            selfAuraEmitters[#selfAuraEmitters + 1] = emitter
+                        end
+                    end
+                else
+                    for _, emitter in ipairs(selfAuraEmitters) do
+                        emitter.Color = colors
+                    end
+                end
+                -- A new hit refreshes the timer rather than stacking another cloak.
+                selfAuraSerial += 1
+                local serial = selfAuraSerial
+                task.delay(SELF_AURA_DURATION, function()
+                    if alive and selfAuraSerial == serial then clearSelfAura() end
+                end)
+            end
+            connect(player.CharacterRemoving, function(char)
+                if selfAuraCharacter == char then clearSelfAura() end
+            end)
+
+            local template = make("Part", nil, {
+                Name = "TrueBlackFlash", Size = Vector3.new(1,1,1),
+                Transparency = 1, Anchored = true, CanCollide = false,
+                CanTouch = false, CanQuery = false
+            })
+            do
+                local part = template
+                local attachment = make("Attachment", part, {Name = "BlackFlash"})
+                make("ParticleEmitter", attachment, {
+                    Name = "BigPop1",
+                    Texture = "rbxassetid://991687067",
+                    Enabled = false,
+                    Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 0, 0), NumberSequenceKeypoint.new(0.166194, 20.9756, 0), NumberSequenceKeypoint.new(0.684194, 25.32266, 0), NumberSequenceKeypoint.new(1, 25.47625, 0)}),
+                    Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0, 0), NumberSequenceKeypoint.new(0.414194, 0, 0), NumberSequenceKeypoint.new(0.548194, 1, 0), NumberSequenceKeypoint.new(1, 1, 0)}),
+                    Color = ColorSequence.new({ColorSequenceKeypoint.new(0, Color3.new(0.05882353, 0.4196078, 1)), ColorSequenceKeypoint.new(1, Color3.new(0.05882353, 0.4196078, 1))}),
+                    Brightness = 15,
+                    Rate = 10,
+                    Drag = 0,
+                    LightEmission = -15,
+                    ZOffset = -1,
+                    TimeScale = 1,
+                    Lifetime = NumberRange.new(0.15, 0.15),
+                    Speed = NumberRange.new(0, 0),
+                    RotSpeed = NumberRange.new(0, 0),
+                    Rotation = NumberRange.new(-360, 360),
+                    SpreadAngle = Vector2.new(0, 0),
+                    EmissionDirection = Enum.NormalId.Top
+                })
+                make("ParticleEmitter", attachment, {
+                    Name = "BigSparkCircle",
+                    Texture = "rbxassetid://1075864321",
+                    Enabled = false,
+                    Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 0, 0), NumberSequenceKeypoint.new(0.1482412, 4.037267, 0), NumberSequenceKeypoint.new(0.6959799, 5.403727, 0), NumberSequenceKeypoint.new(1, 0, 0)}),
+                    Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0.825, 0), NumberSequenceKeypoint.new(1, 1, 0)}),
+                    Color = ColorSequence.new({ColorSequenceKeypoint.new(0, Color3.new(0, 0.7333333, 1)), ColorSequenceKeypoint.new(1, Color3.new(0, 0.7333333, 1))}),
+                    Brightness = 0.5,
+                    Rate = 20,
+                    Drag = 0,
+                    LightEmission = 0.1,
+                    ZOffset = 0,
+                    TimeScale = 1,
+                    Lifetime = NumberRange.new(1, 1),
+                    Speed = NumberRange.new(0, 0),
+                    RotSpeed = NumberRange.new(0, 0),
+                    Rotation = NumberRange.new(-360, 360),
+                    SpreadAngle = Vector2.new(0, 0),
+                    EmissionDirection = Enum.NormalId.Top
+                })
+                make("ParticleEmitter", attachment, {
+                    Name = "BigPop2",
+                    Texture = "rbxassetid://991687067",
+                    Enabled = false,
+                    Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 0, 0), NumberSequenceKeypoint.new(0.166194, 20.9756, 0), NumberSequenceKeypoint.new(0.684194, 25.32266, 0), NumberSequenceKeypoint.new(1, 25.47625, 0)}),
+                    Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0, 0), NumberSequenceKeypoint.new(0.414194, 0, 0), NumberSequenceKeypoint.new(0.548194, 1, 0), NumberSequenceKeypoint.new(1, 1, 0)}),
+                    Color = ColorSequence.new({ColorSequenceKeypoint.new(0, Color3.new(0.01960784, 0.4117647, 1)), ColorSequenceKeypoint.new(1, Color3.new(0.01960784, 0.4117647, 1))}),
+                    Brightness = 15,
+                    Rate = 20,
+                    Drag = 0,
+                    LightEmission = -10,
+                    ZOffset = 1,
+                    TimeScale = 1,
+                    Lifetime = NumberRange.new(0.15, 0.15),
+                    Speed = NumberRange.new(0, 0),
+                    RotSpeed = NumberRange.new(0, 0),
+                    Rotation = NumberRange.new(-360, 360),
+                    SpreadAngle = Vector2.new(0, 0),
+                    EmissionDirection = Enum.NormalId.Top
+                })
+                make("ParticleEmitter", attachment, {
+                    Name = "BigSpark1",
+                    Texture = "rbxassetid://11861733639",
+                    Enabled = false,
+                    Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 12, 0), NumberSequenceKeypoint.new(1, 12, 0)}),
+                    Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 1, 0), NumberSequenceKeypoint.new(0.4600998, 1, 0), NumberSequenceKeypoint.new(0.4850374, 0, 0), NumberSequenceKeypoint.new(1, 0, 0)}),
+                    Color = ColorSequence.new({ColorSequenceKeypoint.new(0, Color3.new(0.08235294, 0.4352941, 1)), ColorSequenceKeypoint.new(1, Color3.new(0.08235294, 0.4352941, 1))}),
+                    Brightness = 25,
+                    Rate = 25,
+                    Drag = 5,
+                    LightEmission = -10,
+                    ZOffset = 0,
+                    TimeScale = 1,
+                    Lifetime = NumberRange.new(0.2, 0.4),
+                    Speed = NumberRange.new(15, 15),
+                    RotSpeed = NumberRange.new(-10, 10),
+                    Rotation = NumberRange.new(-1000, 1000),
+                    SpreadAngle = Vector2.new(180, 180),
+                    EmissionDirection = Enum.NormalId.Top,
+                    FlipbookLayout = Enum.ParticleFlipbookLayout.Grid4x4,
+                    FlipbookMode = Enum.ParticleFlipbookMode.OneShot,
+                    FlipbookFramerate = NumberRange.new(40, 40),
+                    FlipbookStartRandom = false
+                })
+                make("ParticleEmitter", attachment, {
+                    Name = "StartSpark",
+                    Texture = "rbxassetid://11862032588",
+                    Enabled = false,
+                    Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 10, 0), NumberSequenceKeypoint.new(1, 10, 0)}),
+                    Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 1, 0), NumberSequenceKeypoint.new(0.5723192, 1, 0), NumberSequenceKeypoint.new(0.6197008, 0, 0), NumberSequenceKeypoint.new(1, 0, 0)}),
+                    Color = ColorSequence.new({ColorSequenceKeypoint.new(0, Color3.new(0.08235294, 0.4352941, 1)), ColorSequenceKeypoint.new(1, Color3.new(0.08235294, 0.4352941, 1))}),
+                    Brightness = 25,
+                    Rate = 2,
+                    Drag = 1,
+                    LightEmission = -10,
+                    ZOffset = 0,
+                    TimeScale = 0.8,
+                    Lifetime = NumberRange.new(0.3, 0.4),
+                    Speed = NumberRange.new(0, 0),
+                    RotSpeed = NumberRange.new(-10, 10),
+                    Rotation = NumberRange.new(-1000, 1000),
+                    SpreadAngle = Vector2.new(180, 180),
+                    EmissionDirection = Enum.NormalId.Top,
+                    FlipbookLayout = Enum.ParticleFlipbookLayout.Grid4x4,
+                    FlipbookMode = Enum.ParticleFlipbookMode.OneShot,
+                    FlipbookFramerate = NumberRange.new(40, 40),
+                    FlipbookStartRandom = true
+                })
+                make("ParticleEmitter", attachment, {
+                    Name = "BigSpark2",
+                    Texture = "rbxassetid://11515478646",
+                    Enabled = false,
+                    Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 2, 0), NumberSequenceKeypoint.new(0.8165829, 2.049689, 0), NumberSequenceKeypoint.new(0.8819095, 0.3105587, 0), NumberSequenceKeypoint.new(1, 0, 0)}),
+                    Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 1, 0), NumberSequenceKeypoint.new(0.3915212, 1, 0), NumberSequenceKeypoint.new(0.4526185, 0, 0), NumberSequenceKeypoint.new(1, 0, 0)}),
+                    Color = ColorSequence.new({ColorSequenceKeypoint.new(0, Color3.new(0.02745098, 0.4156863, 1)), ColorSequenceKeypoint.new(1, Color3.new(0.02745098, 0.4156863, 1))}),
+                    Brightness = 25,
+                    Rate = 25,
+                    Drag = 15,
+                    LightEmission = -10,
+                    ZOffset = 0,
+                    TimeScale = 1,
+                    Lifetime = NumberRange.new(0.35, 0.35),
+                    Speed = NumberRange.new(45, 45),
+                    RotSpeed = NumberRange.new(-60, 60),
+                    Rotation = NumberRange.new(-1000, 1000),
+                    SpreadAngle = Vector2.new(180, 180),
+                    EmissionDirection = Enum.NormalId.Top,
+                    FlipbookLayout = Enum.ParticleFlipbookLayout.Grid4x4,
+                    FlipbookMode = Enum.ParticleFlipbookMode.Loop,
+                    FlipbookFramerate = NumberRange.new(40, 40),
+                    FlipbookStartRandom = true
+                })
+                make("ParticleEmitter", attachment, {
+                    Name = "MembraneSpark",
+                    Texture = "rbxassetid://13784241004",
+                    Enabled = false,
+                    Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 4, 0), NumberSequenceKeypoint.new(0.02763819, 8.260869, 0), NumberSequenceKeypoint.new(1, 8.757764, 0)}),
+                    Transparency = NumberSequence.new({NumberSequenceKeypoint.new(0, 0, 0), NumberSequenceKeypoint.new(1, 0, 0)}),
+                    Color = ColorSequence.new({ColorSequenceKeypoint.new(0, Color3.new(0.03137255, 0.5490196, 1)), ColorSequenceKeypoint.new(1, Color3.new(0.03137255, 0.5490196, 1))}),
+                    Brightness = 10,
+                    Rate = 1,
+                    Drag = 0,
+                    LightEmission = -1,
+                    ZOffset = 0,
+                    TimeScale = 0.5,
+                    Lifetime = NumberRange.new(1, 1),
+                    Speed = NumberRange.new(0.01, 0.01),
+                    RotSpeed = NumberRange.new(0, 0),
+                    Rotation = NumberRange.new(-360, 360),
+                    SpreadAngle = Vector2.new(0, 0),
+                    EmissionDirection = Enum.NormalId.Back,
+                    FlipbookLayout = Enum.ParticleFlipbookLayout.Grid4x4,
+                    FlipbookMode = Enum.ParticleFlipbookMode.OneShot,
+                    FlipbookFramerate = NumberRange.new(32, 32),
+                    FlipbookStartRandom = false,
+                    Orientation = Enum.ParticleOrientation.VelocityPerpendicular
+                })
+                make("Sound", part, {Name = "Startup", SoundId = "rbxassetid://9114465885", Volume = 3, PlaybackSpeed = 1, RollOffMinDistance = 10, RollOffMaxDistance = 1000})
+                make("Sound", part, {Name = "Startup2", SoundId = "rbxassetid://16447860560", Volume = 3, PlaybackSpeed = 1, RollOffMinDistance = 10, RollOffMaxDistance = 1000})
+                make("Sound", part, {Name = "RipIt1", SoundId = "rbxassetid://16447861346", Volume = 3, PlaybackSpeed = 0.9, RollOffMinDistance = 10, RollOffMaxDistance = 1000})
+                make("Sound", part, {Name = "RipIt2", SoundId = "rbxassetid://16447862107", Volume = 5, PlaybackSpeed = 0.85, RollOffMinDistance = 10, RollOffMaxDistance = 1000})
+            end
+
+            local effects = make("Folder", Workspace, {Name = "LocalTrueBlackFlash"})
+            local gui = make("ScreenGui", player:WaitForChild("PlayerGui"), {
+                Name = "TrueBlackFlashImpact", ResetOnSpawn = false,
+                IgnoreGuiInset = true, DisplayOrder = -1, Enabled = false
+            })
+            local backdrop = make("Frame", gui, {
+                Size = UDim2.fromScale(1,1), BackgroundColor3 = Color3.new(0,0,0),
+                BackgroundTransparency = 0.045, BorderSizePixel = 0
+            })
+            local view = make("ViewportFrame", backdrop, {
+                Size = UDim2.fromScale(1,1), BackgroundTransparency = 1,
+                Ambient = Color3.new(1,1,1), LightColor = Color3.new(1,1,1)
+            })
+            local viewCamera = make("Camera", view)
+            view.CurrentCamera = viewCamera
+            local silhouettes = make("WorldModel", view)
+            local flashUntil = 0
+            local cameraState
+            local renderKey = "TrueBlackFlashCamera"
+
+            local function addSilhouette(character)
+                if not character then return end
+                for _, part in ipairs(character:GetDescendants()) do
+                    if part:IsA("BasePart") and part.Transparency < 0.95
+                        and part.LocalTransparencyModifier < 0.95 then
+                        local ok, clone = pcall(function() return part:Clone() end)
+                        if ok and clone then
+                            for _, child in ipairs(clone:GetChildren()) do
+                                if not child:IsA("SpecialMesh") then child:Destroy() end
+                            end
+                            clone.Color = Color3.new(1,1,1)
+                            clone.Material = Enum.Material.Neon
+                            clone.Transparency = 0
+                            clone.LocalTransparencyModifier = 0
+                            clone.Reflectance = 0
+                            clone.Anchored = true
+                            clone.CanCollide = false
+                            if clone:IsA("MeshPart") then clone.TextureID = "" end
+                            local mesh = clone:FindFirstChildOfClass("SpecialMesh")
+                            if mesh then
+                                mesh.TextureId = ""
+                                mesh.VertexColor = Vector3.new(1,1,1)
+                            end
+                            clone.Parent = silhouettes
+                        end
+                    end
+                end
+            end
+
+            local function restoreCamera()
+                if cameraState then
+                    pcall(function() cameraState.camera.FieldOfView = cameraState.base end)
+                    cameraState = nil
+                end
+            end
+
+            -- Apply after the ordinary camera controller on each rendered frame.
+            RunService:BindToRenderStep(renderKey, Enum.RenderPriority.Last.Value + 1, function()
+                if not alive then return end
+                local now = os.clock()
+                local cam = Workspace.CurrentCamera
+                if cameraState then
+                    local st = cameraState
+                    local elapsed = now - st.start
+                    if cam ~= st.camera or elapsed >= FOV_LEAD + FLASH_TIME + FOV_HOLD + FOV_RECOVERY then
+                        restoreCamera()
+                    else
+                        if elapsed < FOV_ATTACK then
+                            local t = math.clamp(elapsed / FOV_ATTACK, 0, 1)
+                            local eased = 1 - (1 - t) ^ 3
+                            cam.FieldOfView = st.initial + (st.punched - st.initial) * eased
+                        else
+                            local t = math.clamp((elapsed - FOV_LEAD - FLASH_TIME - FOV_HOLD) / FOV_RECOVERY, 0, 1)
+                            local recovery = t * t * (3 - 2 * t)
+                            cam.FieldOfView = st.base + (st.punched - st.base) * (1 - recovery)
+                        end
+                    end
+                end
+                if gui.Enabled then
+                    if now >= flashUntil or not cam then
+                        gui.Enabled = false
+                        silhouettes:ClearAllChildren()
+                    else
+                        viewCamera.CFrame = cam.CFrame
+                        viewCamera.FieldOfView = cam.FieldOfView
+                    end
+                end
+            end)
+
+            -- Pre-cache the extra impact audio so hits do not wait for a network request.
+            local EXTRA_IMPACT_URL = "https://raw.githubusercontent.com/Gurberson/gurtson/main/DEPENDENCIES/MY_FOLDER/Impact.mp3"
+            local EXTRA_IMPACT_FILE = "TrueBlackFlash_Impact.mp3"
+            local extraImpactAsset
+            local extraImpactWarned = false
+            local function warnExtraImpact(reason)
+                if not extraImpactWarned then
+                    extraImpactWarned = true
+                    warn("[TrueBlackFlash] Extra impact audio: " .. tostring(reason))
+                end
+            end
+
+            task.spawn(function()
+                local registerAsset = getcustomasset or getsynasset
+                if type(registerAsset) ~= "function" or type(writefile) ~= "function" then
+                    warnExtraImpact("local audio assets are not supported by this client")
+                    return
+                end
+                local ok, result = pcall(function()
+                    if not (type(isfile) == "function" and isfile(EXTRA_IMPACT_FILE)) then
+                        local bytes = game:HttpGet(EXTRA_IMPACT_URL)
+                        assert(type(bytes) == "string" and #bytes > 3, "empty audio response")
+                        local first, second = bytes:byte(1, 2)
+                        assert(bytes:sub(1, 3) == "ID3" or (first == 255 and second >= 224), "response is not MP3 audio")
+                        writefile(EXTRA_IMPACT_FILE, bytes)
+                    end
+                    local asset = registerAsset(EXTRA_IMPACT_FILE)
+                    assert(type(asset) == "string" and #asset > 0, "could not register MP3")
+                    return asset
+                end)
+                if not alive then return end
+                if not ok then warnExtraImpact(result) return end
+                extraImpactAsset = result
+                local preloadSound = Instance.new("Sound")
+                preloadSound.SoundId = result
+                pcall(function() game:GetService("ContentProvider"):PreloadAsync({preloadSound}) end)
+                preloadSound:Destroy()
+            end)
+
+            local function playExtraImpactSound()
+                if not alive then return end
+                if not extraImpactAsset then
+                    warnExtraImpact("MP3 is not ready; skipping the extra sound")
+                    return
+                end
+                local sound = make("Sound", effects, {
+                    Name = "ExtraImpact", SoundId = extraImpactAsset, Volume = EXTRA_IMPACT_VOLUME
+                })
+                sound.Ended:Once(function() sound:Destroy() end)
+                Debris:AddItem(sound, 60)
+                sound:Play()
+            end
+
+            local function playImpact(target, amount)
+                local root = rootOf(target)
+                local myRoot = rootOf(player.Character)
+                local cam = Workspace.CurrentCamera
+                local myHum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+                if not root or not cam or not myHum or myHum.Health <= 0 then return end
+
+                -- Zoom out first, then display the original impact flash.
+                if cameraState and cameraState.camera ~= cam then restoreCamera() end
+                local base = cameraState and cameraState.base or cam.FieldOfView
+                local punched = math.clamp(base * FOV_MULTIPLIER, 1, 120)
+                local state = {camera = cam, base = base, initial = cam.FieldOfView, punched = punched, start = os.clock()}
+                cameraState = state
+                gui.Enabled = false
+                silhouettes:ClearAllChildren()
+                local char = player.Character
+                local impactPosition = root.Position
+                local impactDirection = myRoot and myRoot.CFrame.LookVector or root.CFrame.LookVector
+
+                task.delay(FOV_LEAD, function()
+                    if not alive or cameraState ~= state or Workspace.CurrentCamera ~= cam or player.Character ~= char or myHum.Health <= 0 then return end
+                    silhouettes:ClearAllChildren()
+                    addSilhouette(char)
+                    if target ~= char then addSilhouette(target) end
+                    viewCamera.CFrame = cam.CFrame
+                    viewCamera.FieldOfView = cam.FieldOfView
+                    flashUntil = os.clock() + FLASH_TIME
+                    gui.Enabled = true
+                    playExtraImpactSound()
+
+                    -- Spawn reconstructed particles at the target's impact point.
+                    local fx = template:Clone()
+                    fx.CFrame = CFrame.new(impactPosition, impactPosition + impactDirection)
+                    fx.Parent = effects
+                    -- Source particle burst: use the new VFX's original counts and sizes.
+                    local counts = {StartSpark=15, BigPop1=1, BigPop2=1,
+                        BigSpark1=15, BigSpark2=25, BigSparkCircle=25}
+                    local manaColor = getManaColor()
+                    playTargetAura(target, manaColor)
+                    playSelfAura(manaColor)
+                    onImpact(char)
+                    for _, obj in ipairs(fx:GetDescendants()) do
+                        if obj:IsA("ParticleEmitter") then
+                            obj.Color = ColorSequence.new(manaColor)
+                            local count = counts[obj.Name]
+                            if count then obj:Emit(count) end
+                        elseif obj:IsA("Sound") then
+                            obj:Play()
+                        end
+                    end
+                    Debris:AddItem(fx, 4)
+                end)
+            end
+
+            -- Sentinel-style target selection: nearest-facing candidate within 13 studs.
+            local flat = Vector3.new(1,0,1)
+            local swingAt = -math.huge
+            local function facedTarget()
+                local char = player.Character
+                local myRoot = rootOf(char)
+                if not myRoot then return end
+                local look = myRoot.CFrame.LookVector * flat
+                if look.Magnitude < 0.01 then return end
+                look = look.Unit
+                local best, bestDot
+                for _, model in ipairs(live:GetChildren()) do
+                    local root = model ~= char and rootOf(model)
+                    if root and (root.Position-myRoot.Position).Magnitude <= REACH then
+                        local offset = (root.Position-myRoot.Position) * flat
+                        local dot = offset.Magnitude > 0.01 and look:Dot(offset.Unit) or 1
+                        if dot > 0 and (not bestDot or dot > bestDot) then
+                            best, bestDot = model, dot
+                        end
+                    end
+                end
+                return best
+            end
+
+            local charConnection
+            local function bindCharacter(char)
+                if charConnection then charConnection:Disconnect() end
+                swingAt = -math.huge
+                if char then
+                    charConnection = char.ChildAdded:Connect(function(child)
+                        if child.Name == "LightAttack" or child.Name == "HeavyAttack" then
+                            swingAt = os.clock()
+                        end
+                    end)
+                end
+            end
+            bindCharacter(player.Character)
+            connect(player.CharacterAdded, function(char)
+                restoreCamera()
+                gui.Enabled = false
+                silhouettes:ClearAllChildren()
+                bindCharacter(char)
+            end)
+
+            local function unwatch(model)
+                local state = targets[model]
+                if not state then return end
+                targets[model] = nil
+                for _, c in ipairs(state.connections) do c:Disconnect() end
+            end
+
+            local function watch(model)
+                if not alive or not model:IsA("Model") or model == player.Character or targets[model] then return end
+                local state = {connections = {}, cue = -math.huge, serial = 0}
+                targets[model] = state
+                task.spawn(function()
+                    local hum = model:FindFirstChildOfClass("Humanoid") or model:WaitForChild("Humanoid", 5)
+                    local root = rootOf(model) or model:WaitForChild("HumanoidRootPart", 5)
+                    if not alive or targets[model] ~= state or not hum or not root then return end
+                    local lastHealth = hum.Health
+                    local function cue() state.cue = os.clock() end
+                    connect(model.ChildAdded, function(child)
+                        if child.Name == "Stun" then cue() end
+                    end, state.connections)
+                    local function bindSound(sound)
+                        if sound:IsA("Sound") and sound.Name == "HolyClash" then
+                            connect(sound.Played, cue, state.connections)
+                        end
+                    end
+                    for _, sound in ipairs(root:GetChildren()) do bindSound(sound) end
+                    connect(root.ChildAdded, bindSound, state.connections)
+                    connect(hum.HealthChanged, function(health)
+                        local delta = lastHealth-health
+                        lastHealth = health
+                        if delta < DAMAGE or model == player.Character then return end
+                        local char = player.Character
+                        if not char then return end
+                        local at = os.clock()
+                        local swung = at-swingAt <= SWING_WINDOW or char:FindFirstChild("LightAttack") or char:FindFirstChild("HeavyAttack")
+                        local creator = hum:FindFirstChild("creator")
+                        local credited = creator and creator:IsA("ObjectValue") and creator.Value
+                        if not swung then return end
+                        if credited and credited ~= player and credited ~= char then return end
+                        if credited ~= player and credited ~= char and facedTarget() ~= model then return end
+                        state.serial += 1
+                        local serial = state.serial
+                        local function finish()
+                            if not alive or targets[model] ~= state or state.serial ~= serial or player.Character ~= char then return end
+                            local tag = hum:FindFirstChild("creator")
+                            local credit = tag and tag:IsA("ObjectValue") and tag.Value
+                            if credit and credit ~= player and credit ~= char then return end
+                            if credit == player or credit == char or math.abs(state.cue-at) <= CUE_WINDOW then
+                                if hitRandom:NextNumber() < TRIGGER_CHANCE then
+                                    playImpact(model, delta)
+                                end
+                            end
+                        end
+                        if credited == player or credited == char or at-state.cue <= CUE_WINDOW then
+                            finish()
+                        else
+                            task.delay(CUE_WINDOW, finish)
+                        end
+                    end, state.connections)
+                end)
+            end
+            for _, model in ipairs(live:GetChildren()) do watch(model) end
+            connect(live.ChildAdded, watch)
+            connect(live.ChildRemoved, unwatch)
+
+            local function stopVisuals()
+                if not alive then return end
+                alive = false
+                for _, c in ipairs(connections) do c:Disconnect() end
+                if charConnection then charConnection:Disconnect() end
+                for model in pairs(targets) do unwatch(model) end
+                RunService:UnbindFromRenderStep(renderKey)
+                restoreCamera()
+                gui:Destroy()
+                for _, aura in pairs(activeAuras) do aura:Destroy() end
+                table.clear(activeAuras)
+                clearSelfAura()
+                effects:Destroy()
+                template:Destroy()
+            end
+
+            local function auraActive()
+                local char = player.Character
+                if not alive or not char or selfAuraCharacter ~= char then return false end
+                for _, emitter in ipairs(selfAuraEmitters) do
+                    if emitter.Parent and emitter.Enabled and emitter:IsDescendantOf(char) then return true end
+                end
+                return false
+            end
+            local function resetVisuals()
+                clearSelfAura()
+                restoreCamera()
+                gui.Enabled = false
+                silhouettes:ClearAllChildren()
+                for _, aura in pairs(activeAuras) do aura:Destroy() end
+                table.clear(activeAuras)
+                effects:ClearAllChildren()
+            end
+            return {stop = stopVisuals, auraActive = auraActive, reset = resetVisuals}
+        end
+
+        local TBF_TRACKS = {"BlackFlash1.mp3", "BlackFlash2.mp3"}
+        local TBF_TRACK_ROOT = "https://raw.githubusercontent.com/Gurberson/gurtson/main/DEPENDENCIES/MY_FOLDER/"
+        local TBF_END_FADE = 3
+        local TBF_LOAD_TIMEOUT = 20
+        local tbf_sound = Instance.new("Sound")
+        tbf_sound.Name = "HydroxideTrueBlackFlashTheme"
+        tbf_sound.Looped = false
+        tbf_sound.Volume = 0
+        tbf_sound.Parent = Services.SoundService
+        local tbf_runtime, tbf_character
+        local tbf_serial = 0
+        local tbf_pending, tbf_playing = false, false
+        local tbf_requested_at = 0
+        local tbf_assets, tbf_loading = {}, {}
+
+        local function tbf_asset(name)
+            if tbf_assets[name] then return tbf_assets[name] end
+            if tbf_loading[name] then
+                local started = os.clock()
+                repeat task.wait(0.05) until not tbf_loading[name] or shared.is_unloading or os.clock()-started > TBF_LOAD_TIMEOUT
+                return tbf_assets[name]
+            end
+            tbf_loading[name] = true
+            local ok, result = pcall(function()
+                local path = battle_ensure_cached({name = "TBF_"..name, sha = "v1", download_url = TBF_TRACK_ROOT..name})
+                if not path then return nil end
+                return battle_make_asset(path)
+            end)
+            if ok and type(result) == "string" and result ~= "" then tbf_assets[name] = result end
+            tbf_loading[name] = nil
+            return tbf_assets[name]
+        end
+
+        local function tbf_character_alive(char)
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            return char ~= nil and char == plr.Character and char.Parent ~= nil and hum ~= nil and hum.Health > 0
+        end
+
+        local function tbf_release(resume_battle)
+            tbf_serial += 1
+            tbf_pending, tbf_playing = false, false
+            tbf_sound:Stop()
+            tbf_sound.Volume = 0
+            tbf_character = nil
+            local had_lock = tbf_locked
+            tbf_locked = false
+            if had_lock and resume_battle and not shared.is_unloading and cheat_client.config.battle_theme
+                and tbf_character_alive(plr.Character) and battle_in_danger() then
+                task.spawn(battle_play_new_theme)
+            end
+        end
+
+        local function tbf_begin(char)
+            if not cheat_client.config.true_black_flash or shared.is_unloading or not tbf_character_alive(char) then return end
+            -- Further procs refresh the visual aura but do not restart the current track.
+            if tbf_locked and tbf_character == char then return end
+            if tbf_locked then tbf_release(false) end
+            tbf_locked = true
+            tbf_character = char
+            tbf_serial += 1
+            local serial = tbf_serial
+            tbf_pending = true
+            tbf_requested_at = os.clock()
+            battle_stop_now() -- cancel in-flight normal track downloads and fades immediately
+            local index = battle_random:NextInteger(1, #TBF_TRACKS)
+            local function valid()
+                return serial == tbf_serial and tbf_locked and tbf_pending and cheat_client.config.true_black_flash
+                    and not shared.is_unloading and tbf_character_alive(char)
+            end
+            local function start_track(asset)
+                if not valid() or not asset then return false end
+                local ok = pcall(function()
+                    tbf_sound.SoundId = asset
+                    tbf_sound.TimePosition = 0
+                    tbf_sound.Volume = battle_target_volume()
+                    tbf_sound.Looped = false
+                    tbf_sound:Play()
+                end)
+                if ok then
+                    tbf_pending = false
+                    tbf_playing = true
+                    tbf_requested_at = os.clock()
+                    return true
+                end
+                return false
+            end
+            -- Cached track starts synchronously on impact. Fall back only if it cannot load.
+            local chosen = TBF_TRACKS[index]
+            if tbf_assets[chosen] and start_track(tbf_assets[chosen]) then return end
+            task.spawn(function()
+                for i = 0, #TBF_TRACKS-1 do
+                    if not valid() then return end
+                    local name = TBF_TRACKS[(index+i-1)%#TBF_TRACKS+1]
+                    if start_track(tbf_asset(name)) then return end
+                end
+                if valid() then tbf_pending = false end
+            end)
+        end
+
+        local tbf_ended_connection = tbf_sound.Ended:Connect(function()
+            tbf_playing = false
+            tbf_sound.Volume = 0
+        end)
+        local tbf_heartbeat_connection = rs.Heartbeat:Connect(function()
+            if not tbf_locked then return end
+            if not tbf_character_alive(tbf_character) or not cheat_client.config.true_black_flash or shared.is_unloading then
+                if tbf_runtime then tbf_runtime.reset() end
+                tbf_release(false)
+                return
+            end
+            if tbf_pending and os.clock()-tbf_requested_at > TBF_LOAD_TIMEOUT then
+                tbf_pending = false
+                tbf_serial += 1
+            end
+            if tbf_playing then
+                local length = tbf_sound.TimeLength
+                local remaining = length-tbf_sound.TimePosition
+                if length > 0 then
+                    -- Fade smoothly over the last three seconds without shortening the song.
+                    tbf_sound.Volume = battle_target_volume()*math.clamp(remaining/TBF_END_FADE, 0, 1)
+                    if not tbf_sound.IsPlaying and os.clock()-tbf_requested_at > 1 then
+                        tbf_playing = false
+                        tbf_sound.Volume = 0
+                    end
+                elseif os.clock()-tbf_requested_at > TBF_LOAD_TIMEOUT then
+                    tbf_sound:Stop()
+                    tbf_playing = false
+                    tbf_sound.Volume = 0
+                end
+            end
+            -- A short song can finish before the two-minute aura. Keep normal music
+            -- silent until both the aura and the selected one-shot track have ended.
+            if not tbf_pending and not tbf_playing and not (tbf_runtime and tbf_runtime.auraActive()) then
+                tbf_release(true)
+            end
+        end)
+
+        function cheat_client.true_black_flash_aura_active()
+            return not shared.is_unloading and cheat_client.config.true_black_flash
+                and tbf_runtime ~= nil and tbf_character_alive(plr.Character)
+                and tbf_runtime.auraActive()
+        end
+
+        function cheat_client.set_true_black_flash_enabled(value)
+            value = value == true
+            cheat_client.config.true_black_flash = value
+            if not value then
+                if tbf_runtime then tbf_runtime.stop() tbf_runtime = nil end
+                tbf_release(true)
+                return
+            end
+            if tbf_runtime or shared.is_unloading then return end
+            local env = getgenv and getgenv() or _G
+            if type(env.TrueBlackFlashStop) == "function" then pcall(env.TrueBlackFlashStop) end
+            tbf_runtime = start_tbf_visuals(tbf_begin)
+            -- Cache and preload both files before a proc, without including Impact.mp3.
+            for _, name in ipairs(TBF_TRACKS) do
+                task.spawn(function()
+                    local asset = tbf_asset(name)
+                    if asset and cheat_client.config.true_black_flash and not shared.is_unloading then
+                        local preload = Instance.new("Sound")
+                        preload.SoundId = asset
+                        pcall(function() Services.ContentProvider:PreloadAsync({preload}) end)
+                        preload:Destroy()
+                    end
+                end)
+            end
+        end
+
+        local function tbf_cleanup()
+            if tbf_runtime then tbf_runtime.stop() tbf_runtime = nil end
+            tbf_release(false)
+            tbf_heartbeat_connection:Disconnect()
+            tbf_ended_connection:Disconnect()
+            tbf_sound:Destroy()
         end
 
         local function battle_begin_fade()
@@ -2207,7 +3150,7 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
         end
 
         local function battle_on_danger_added(instance)
-            if instance ~= plr.Character or not cheat_client.config.battle_theme then
+            if tbf_locked or instance ~= plr.Character or not cheat_client.config.battle_theme then
                 return
             end
 
@@ -2222,7 +3165,7 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
         end
 
         local function battle_on_danger_removed(instance)
-            if instance ~= plr.Character or not cheat_client.config.battle_theme then
+            if tbf_locked or instance ~= plr.Character or not cheat_client.config.battle_theme then
                 return
             end
 
@@ -2271,6 +3214,7 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
         end
 
         function cheat_client.battle_theme_cleanup()
+            tbf_cleanup()
             battle_stop_now()
             pcall(function()
                 battle_sound:Destroy()
@@ -2280,6 +3224,8 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
         local danger_added_connection = cs:GetInstanceAddedSignal("Danger"):Connect(battle_on_danger_added)
         local danger_removed_connection = cs:GetInstanceRemovedSignal("Danger"):Connect(battle_on_danger_removed)
         local battle_character_added_connection = plr.CharacterAdded:Connect(function(character)
+            if tbf_runtime then tbf_runtime.reset() end
+            if tbf_locked then tbf_release(false) end
             battle_stop_now()
 
             -- Normally Danger is added after CharacterAdded. This small deferred check
@@ -13118,6 +14064,15 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
                     else
                         cheat_client.config.battle_theme = value
                     end
+                end
+            })
+
+            group_silent_aim:AddToggle("TrueBlackFlash", {
+                Text = "TRUE BLACK FLASH",
+                Default = cheat_client.config.true_black_flash,
+                Tooltip = "45% chance on a 40+ damage hit. Client-only VFX and a random Black Flash theme; normal theme waits until the aura and song end.",
+                Callback = function(value)
+                    cheat_client.set_true_black_flash_enabled(value)
                 end
             })
 
@@ -39117,7 +40072,12 @@ end
             local foot_serum_speed_locks = {}
 
             local function get_foot_serum_speed()
-                return tonumber(cheat_client.config.foot_serum_value) or FOOT_SERUM_DEFAULT_SPEED
+                local base = tonumber(cheat_client.config.foot_serum_value) or FOOT_SERUM_DEFAULT_SPEED
+                if cheat_client.config.foot_serum and cheat_client.true_black_flash_aura_active
+                    and cheat_client.true_black_flash_aura_active() then
+                    return base + 1.2
+                end
+                return base
             end
 
             local function clear_foot_serum_speed_lock_connections()
