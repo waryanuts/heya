@@ -2935,6 +2935,9 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
 
         local TBF_TRACKS = {"BlackFlash1.mp3", "BlackFlash2.mp3"}
         local TBF_TRACK_ROOT = "https://raw.githubusercontent.com/Gurberson/gurtson/main/DEPENDENCIES/MY_FOLDER/"
+        local TBF_TRACK_API = "https://api.github.com/repos/Gurberson/gurtson/contents/DEPENDENCIES/MY_FOLDER?ref=main"
+        local tbf_entries = {}
+        local tbf_refreshing = false
         local TBF_END_FADE = 3
         local TBF_LOAD_TIMEOUT = 20
         local tbf_sound = Instance.new("Sound")
@@ -2948,22 +2951,63 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
         local tbf_requested_at = 0
         local tbf_assets, tbf_loading = {}, {}
 
-        local function tbf_asset(name)
-            if tbf_assets[name] then return tbf_assets[name] end
-            if tbf_loading[name] then
-                local started = os.clock()
-                repeat task.wait(0.05) until not tbf_loading[name] or shared.is_unloading or os.clock()-started > TBF_LOAD_TIMEOUT
-                return tbf_assets[name]
+        -- Discover numbered tracks on enable. Retain the previous list on API failure.
+        local function tbf_refresh_tracks()
+            if tbf_refreshing then
+                repeat task.wait(0.05) until not tbf_refreshing or shared.is_unloading
+                return
             end
-            tbf_loading[name] = true
+            tbf_refreshing = true
+            local ok, names, entries = pcall(function()
+                local body = battle_http_get(TBF_TRACK_API, true)
+                if not body then return nil end
+                local decoded = Services.HttpService:JSONDecode(body)
+                if type(decoded) ~= "table" then return nil end
+                local found, metadata = {}, {}
+                for _, item in ipairs(decoded) do
+                    if type(item) == "table" and item.type == "file" and type(item.name) == "string"
+                        and item.name:lower():match("^blackflash%d+%.mp3$")
+                        and type(item.download_url) == "string" and item.download_url ~= "" then
+                        found[#found+1] = item.name
+                        metadata[item.name] = {
+                            name = "TBF_"..item.name,
+                            sha = tostring(item.sha or "v1"),
+                            download_url = item.download_url
+                        }
+                    end
+                end
+                table.sort(found)
+                return found, metadata
+            end)
+            if ok and names and #names > 0 and not shared.is_unloading then
+                TBF_TRACKS, tbf_entries = names, entries
+            end
+            tbf_refreshing = false
+        end
+
+        local function tbf_asset_key(name)
+            local entry = tbf_entries[name]
+            return name..":"..(entry and entry.sha or "v1")
+        end
+
+        local function tbf_asset(name)
+            local entry = tbf_entries[name] or {name = "TBF_"..name, sha = "v1", download_url = TBF_TRACK_ROOT..name}
+            local key = tbf_asset_key(name)
+            if tbf_assets[key] then return tbf_assets[key] end
+            if tbf_loading[key] then
+                local started = os.clock()
+                repeat task.wait(0.05) until not tbf_loading[key] or shared.is_unloading or os.clock()-started > TBF_LOAD_TIMEOUT
+                return tbf_assets[key]
+            end
+            tbf_loading[key] = true
             local ok, result = pcall(function()
-                local path = battle_ensure_cached({name = "TBF_"..name, sha = "v1", download_url = TBF_TRACK_ROOT..name})
+                local path = battle_ensure_cached(entry)
                 if not path then return nil end
                 return battle_make_asset(path)
             end)
-            if ok and type(result) == "string" and result ~= "" then tbf_assets[name] = result end
-            tbf_loading[name] = nil
-            return tbf_assets[name]
+            if ok and type(result) == "string" and result ~= "" then tbf_assets[key] = result end
+            tbf_loading[key] = nil
+            return tbf_assets[key]
         end
 
         local function tbf_character_alive(char)
@@ -2997,7 +3041,8 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
             tbf_pending = true
             tbf_requested_at = os.clock()
             battle_stop_now() -- cancel in-flight normal track downloads and fades immediately
-            local index = battle_random:NextInteger(1, #TBF_TRACKS)
+            local tracks = TBF_TRACKS -- snapshot, so a refresh cannot change the selection mid-play
+            local index = battle_random:NextInteger(1, #tracks)
             local function valid()
                 return serial == tbf_serial and tbf_locked and tbf_pending and cheat_client.config.true_black_flash
                     and not shared.is_unloading and tbf_character_alive(char)
@@ -3020,12 +3065,20 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
                 return false
             end
             -- Cached track starts synchronously on impact. Fall back only if it cannot load.
-            local chosen = TBF_TRACKS[index]
-            if tbf_assets[chosen] and start_track(tbf_assets[chosen]) then return end
+            local chosen = tracks[index]
+            local cached = tbf_assets[tbf_asset_key(chosen)]
+            if cached and start_track(cached) then return end
             task.spawn(function()
-                for i = 0, #TBF_TRACKS-1 do
+                -- If discovery is still running on the first proc, use its results once ready.
+                while tbf_refreshing and valid() do task.wait(0.05) end
+                if not valid() then return end
+                if tracks ~= TBF_TRACKS then
+                    tracks = TBF_TRACKS
+                    index = battle_random:NextInteger(1, #tracks)
+                end
+                for i = 0, #tracks-1 do
                     if not valid() then return end
-                    local name = TBF_TRACKS[(index+i-1)%#TBF_TRACKS+1]
+                    local name = tracks[(index+i-1)%#tracks+1]
                     if start_track(tbf_asset(name)) then return end
                 end
                 if valid() then tbf_pending = false end
@@ -3088,18 +3141,25 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
             local env = getgenv and getgenv() or _G
             if type(env.TrueBlackFlashStop) == "function" then pcall(env.TrueBlackFlashStop) end
             tbf_runtime = start_tbf_visuals(tbf_begin)
-            -- Cache and preload both files before a proc, without including Impact.mp3.
-            for _, name in ipairs(TBF_TRACKS) do
-                task.spawn(function()
-                    local asset = tbf_asset(name)
-                    if asset and cheat_client.config.true_black_flash and not shared.is_unloading then
-                        local preload = Instance.new("Sound")
-                        preload.SoundId = asset
-                        pcall(function() Services.ContentProvider:PreloadAsync({preload}) end)
-                        preload:Destroy()
-                    end
-                end)
-            end
+            -- Refresh on enable (including saved-config startup), then cache/preload
+            -- only numbered BlackFlash tracks. Impact.mp3 remains a separate sound.
+            local runtime = tbf_runtime
+            task.spawn(function()
+                tbf_refresh_tracks()
+                if tbf_runtime ~= runtime or not cheat_client.config.true_black_flash or shared.is_unloading then return end
+                for _, name in ipairs(TBF_TRACKS) do
+                    task.spawn(function()
+                        if tbf_runtime ~= runtime or shared.is_unloading then return end
+                        local asset = tbf_asset(name)
+                        if asset and tbf_runtime == runtime and cheat_client.config.true_black_flash and not shared.is_unloading then
+                            local preload = Instance.new("Sound")
+                            preload.SoundId = asset
+                            pcall(function() Services.ContentProvider:PreloadAsync({preload}) end)
+                            preload:Destroy()
+                        end
+                    end)
+                end
+            end)
         end
 
         local function tbf_cleanup()
