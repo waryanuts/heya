@@ -2162,6 +2162,10 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
 
             local DAMAGE = 40
             local TRIGGER_CHANCE = 0.45
+            local STATE_CHANCE_MULTIPLIER = 1.25
+            local STATE_DAMAGE_MULTIPLIER = 0.97
+            local MAX_TRIGGER_CHANCE = 0.80
+            local MIN_DAMAGE = 25
             local hitRandom = Random.new()
             local REACH = 13
             local SWING_WINDOW = 1
@@ -2323,8 +2327,31 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
             local selfAuraEmitters = {}
             local selfAuraSerial = 0
             local selfAuraCharacter
+            local stateChance = TRIGGER_CHANCE
+            local stateDamage = DAMAGE
+
+            local function auraActive()
+                local char = player.Character
+                if not alive or not char or selfAuraCharacter ~= char then return false end
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                if not hum or hum.Health <= 0 then return false end
+                for _, emitter in ipairs(selfAuraEmitters) do
+                    if emitter.Parent and emitter.Enabled and emitter:IsDescendantOf(char) then return true end
+                end
+                return false
+            end
+
+            local function currentHitRequirements()
+                if not auraActive() then
+                    stateChance = TRIGGER_CHANCE
+                    stateDamage = DAMAGE
+                end
+                return stateDamage, stateChance
+            end
 
             local function clearSelfAura()
+                stateChance = TRIGGER_CHANCE
+                stateDamage = DAMAGE
                 selfAuraSerial += 1
                 for _, emitter in ipairs(selfAuraEmitters) do
                     emitter:Destroy()
@@ -2382,6 +2409,9 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
                         end
                     end
                 else
+                    -- Only a successful Black Flash during an existing aura adds a stack.
+                    stateChance = math.min(MAX_TRIGGER_CHANCE, stateChance * STATE_CHANCE_MULTIPLIER)
+                    stateDamage = math.max(MIN_DAMAGE, stateDamage * STATE_DAMAGE_MULTIPLIER)
                     for _, emitter in ipairs(selfAuraEmitters) do
                         emitter.Color = colors
                     end
@@ -2838,7 +2868,8 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
                     connect(hum.HealthChanged, function(health)
                         local delta = lastHealth-health
                         lastHealth = health
-                        if delta < DAMAGE or model == player.Character then return end
+                        local requiredDamage = currentHitRequirements()
+                        if delta < requiredDamage or model == player.Character then return end
                         local char = player.Character
                         if not char then return end
                         local at = os.clock()
@@ -2856,7 +2887,8 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
                             local credit = tag and tag:IsA("ObjectValue") and tag.Value
                             if credit and credit ~= player and credit ~= char then return end
                             if credit == player or credit == char or math.abs(state.cue-at) <= CUE_WINDOW then
-                                if hitRandom:NextNumber() < TRIGGER_CHANCE then
+                                local requiredDamage, chance = currentHitRequirements()
+                                if delta >= requiredDamage and hitRandom:NextNumber() < chance then
                                     playImpact(model, delta)
                                 end
                             end
@@ -2889,14 +2921,6 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
                 template:Destroy()
             end
 
-            local function auraActive()
-                local char = player.Character
-                if not alive or not char or selfAuraCharacter ~= char then return false end
-                for _, emitter in ipairs(selfAuraEmitters) do
-                    if emitter.Parent and emitter.Enabled and emitter:IsDescendantOf(char) then return true end
-                end
-                return false
-            end
             local function resetVisuals()
                 clearSelfAura()
                 restoreCamera()
@@ -14070,7 +14094,7 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
             group_silent_aim:AddToggle("TrueBlackFlash", {
                 Text = "TRUE BLACK FLASH",
                 Default = cheat_client.config.true_black_flash,
-                Tooltip = "45% chance on a 40+ damage hit. Client-only VFX and a random Black Flash theme; normal theme waits until the aura and song end.",
+                Tooltip = "Base 45% chance on 40+ damage. Each Black Flash during the aura multiplies chance by 1.25 (max 80%) and required damage by 0.97 (min 25). Resets when aura ends. Client-only VFX and theme.",
                 Callback = function(value)
                     cheat_client.set_true_black_flash_enabled(value)
                 end
