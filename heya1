@@ -2160,16 +2160,16 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
             local player = Players.LocalPlayer
             local live = Workspace:WaitForChild("Live")
 
-            local DAMAGE = 40
-            local TRIGGER_CHANCE = 0.45
+            local DAMAGE = 37
+            local TRIGGER_CHANCE = 0.55
             local STATE_CHANCE_MULTIPLIER = 1.25
             local STATE_DAMAGE_MULTIPLIER = 0.97
             local MAX_TRIGGER_CHANCE = 0.80
             local MIN_DAMAGE = 25
             local hitRandom = Random.new()
-            local REACH = 13
-            local SWING_WINDOW = 1
-            local CUE_WINDOW = 0.16
+            local REACH = 15
+            local SWING_WINDOW = 1.3
+            local CUE_WINDOW = 0.30
             local FLASH_TIME = 0.22
             local EXTRA_IMPACT_VOLUME = 3
             local FOV_MULTIPLIER = 1.8
@@ -2794,7 +2794,7 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
                 end)
             end
 
-            -- Sentinel-style target selection: nearest-facing candidate within 13 studs.
+            -- Sentinel-style target selection: nearest-facing candidate within 15 studs.
             local flat = Vector3.new(1,0,1)
             local swingAt = -math.huge
             local function facedTarget()
@@ -2810,7 +2810,7 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
                     if root and (root.Position-myRoot.Position).Magnitude <= REACH then
                         local offset = (root.Position-myRoot.Position) * flat
                         local dot = offset.Magnitude > 0.01 and look:Dot(offset.Unit) or 1
-                        if dot > 0 and (not bestDot or dot > bestDot) then
+                        if dot >= math.cos(math.rad(115)) and (not bestDot or dot > bestDot) then
                             best, bestDot = model, dot
                         end
                     end
@@ -14154,7 +14154,7 @@ if game.PlaceId == 3541987450 or game.PlaceId == 5208655184 or game.PlaceId == 1
             group_silent_aim:AddToggle("TrueBlackFlash", {
                 Text = "TRUE BLACK FLASH",
                 Default = cheat_client.config.true_black_flash,
-                Tooltip = "Base 45% chance on 40+ damage. Each Black Flash during the aura multiplies chance by 1.25 (max 80%) and required damage by 0.97 (min 25). Resets when aura ends. Client-only VFX and theme.",
+                Tooltip = "Base 55% chance on 37+ damage. Each Black Flash during the aura multiplies chance by 1.25 (max 80%) and required damage by 0.97 (min 25). Resets when aura ends. Client-only VFX and theme.",
                 Callback = function(value)
                     cheat_client.set_true_black_flash_enabled(value)
                 end
